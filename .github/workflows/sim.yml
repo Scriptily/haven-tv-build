@@ -1,0 +1,89 @@
+name: Simulated live test
+
+# Haven in the TV simulator against a stand-in Home Assistant (tvos/Sim), pressed through by HavenUITests.
+on:
+  workflow_dispatch:
+
+jobs:
+  sim:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode 27 (tvOS 27 SDK)
+        run: |
+          X=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode.app 2>/dev/null | grep -m1 -E "Xcode_27|Xcode.app")
+          if [ -z "$X" ]; then echo "::error::no Xcode 27 on this runner image"; exit 1; fi
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcrun simctl list runtimes | grep -i tvos || true
+          brew install xcodegen ffmpeg
+      - name: Generate project
+        working-directory: tvos
+        run: xcodegen generate
+      - name: Pick a simulator
+        run: |
+          xcrun simctl list devicetypes -j > types.json
+          xcrun simctl list runtimes -j > rts.json
+          python3 - <<'EOF' >> "$GITHUB_ENV"
+          import json, re, subprocess, sys
+          types = {t['name']: t['identifier'] for t in json.load(open('types.json'))['devicetypes']}
+          rts = [r for r in json.load(open('rts.json'))['runtimes'] if r.get('platform') == 'tvOS' and r.get('isAvailable')]
+          ver = lambda r: [int(n) for n in re.findall(r'\d+', r['version'])]
+          rt = sorted(rts, key=ver)[-1]
+          ok = {d['identifier'] for d in rt.get('supportedDeviceTypes', [])}
+          name = next((n for n in sorted(types, reverse=True) if n.startswith('Apple TV 4K') and types[n] in ok), None) \
+              or next(n for n in types if n.startswith('Apple TV') and types[n] in ok)
+          udid = subprocess.check_output(['xcrun', 'simctl', 'create', 'Haven TV', types[name], rt['identifier']]).decode().strip()
+          print(f"SIM={udid}"); print(f"SIM_NAME={name}"); print(f"RUNTIME={rt['identifier']}")
+          EOF
+          grep -E "SIM|RUNTIME" "$GITHUB_ENV"
+      - name: Build
+        working-directory: tvos
+        timeout-minutes: 20
+        run: |
+          xcrun simctl boot "$SIM" || true
+          set -o pipefail
+          xcodebuild build-for-testing -project Haven.xcodeproj -scheme HavenSim -destination "id=$SIM" \
+            -derivedDataPath "$PWD/dd" CODE_SIGNING_ALLOWED=NO 2>&1 | tee bft.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)"
+          xcrun simctl bootstatus "$SIM" -b
+      - name: Unit tests
+        working-directory: tvos
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building -project Haven.xcodeproj -scheme HavenSim -destination "id=$SIM" -only-testing:HavenTests \
+            -derivedDataPath "$PWD/dd" CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log | grep -E "Test Case .*failed|error:|Executed|TEST (EXECUTE )?(SUCCEEDED|FAILED)" || true
+      - name: The stand-in Home Assistant
+        timeout-minutes: 8
+        run: bash tvos/Sim/setup.sh "$PWD/sim" "$SIM"
+      - name: Press through everything
+        working-directory: tvos
+        timeout-minutes: 55
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building -project Haven.xcodeproj -scheme HavenSim -destination "id=$SIM" \
+            -derivedDataPath "$PWD/dd" -only-testing:HavenUITests -skip-testing:HavenUITests/SimulatedTests/test13_Transitions CODE_SIGNING_ALLOWED=NO 2>&1 | tee sim.log | grep -E "Test Case .*(started|passed|failed)|no idle|TEST (EXECUTE )?(SUCCEEDED|FAILED)|Restarting|crash"
+      - name: Record the transitions
+        if: always()
+        working-directory: tvos
+        timeout-minutes: 8
+        run: |
+          xcrun simctl io "$SIM" recordVideo --codec h264 --force ../sim/out/transitions.mov & R=$!
+          xcodebuild test-without-building -project Haven.xcodeproj -scheme HavenSim -destination "id=$SIM" \
+            -derivedDataPath "$PWD/dd" -only-testing:HavenUITests/SimulatedTests/test13_Transitions CODE_SIGNING_ALLOWED=NO > trans.log 2>&1 || true
+          kill -INT $R; wait $R || true
+          find ~/Library/Logs/DiagnosticReports -name "Haven*" -exec cp {} ../sim/out/ \; 2>/dev/null || true
+          grep -c "^ok" ../sim/out/results.txt; grep "^FAIL" ../sim/out/results.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sim
+          path: |
+            sim/out
+            sim/server.log
+            tvos/bft.log
+            tvos/sim.log
+            tvos/test.log
+            tvos/trans.log
+          retention-days: 7
